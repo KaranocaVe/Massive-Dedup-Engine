@@ -1,0 +1,56 @@
+[project]
+name = "massive-dedup-engine-analysis"
+version = "0.1.0"
+description = "Local analysis environment for Massive Dedup Engine"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "click",
+    "dask",
+    "datasketch",
+    "distributed",
+    "duckdb",
+    "ftfy",
+    "fsspec",
+    "ipykernel",
+    "ipython",
+    "jieba",
+    "joblib",
+    "loguru",
+    "lz4",
+    "maxframe",
+    "mmh3",
+    "msgpack",
+    "nltk",
+    "numba",
+    "numpy",
+    "odps",
+    "orjson",
+    "pandas",
+    "pkuseg",
+    "plotly",
+    "polars",
+    "psutil",
+    "pyarrow",
+    "pydantic",
+    "pyyaml",
+    "python-dotenv",
+    "rapidfuzz",
+    "regex",
+    "rich",
+    "scikit-learn",
+    "scipy",
+    "seaborn",
+    "simhash",
+    "textdistance",
+    "torch",
+    "tqdm",
+    "typer",
+    "ujson",
+    "unidecode",
+    "xxhash",
+    "zstandard",
+]
+
+[tool.uv.extra-build-dependencies]
+pkuseg = ["numpy"]
