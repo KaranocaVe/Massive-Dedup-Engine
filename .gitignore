@@ -1,32 +1,51 @@
-# Python bytecode / build artifacts
+# ---- Python ----
 __pycache__/
 *.py[cod]
-*.egg-info/
+*$py.class
+
+# Distribution / packaging
 build/
 dist/
 wheels/
-
-# Virtual environments
-.venv/
-.env
-
-# Jupyter / notebooks
-.ipynb_checkpoints/
+*.egg-info/
+.eggs/
+*.egg
 
 # Test / type / lint caches
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .coverage
+.coverage.*
 htmlcov/
 
-# OS / editor files
+# ---- Virtual environments / secrets ----
+.venv/
+.venv*/
+venv/
+venv*/
+ENV/
+env/
+
+.env
+.env.*
+!.env.example
+
+# ---- Jupyter ----
+.ipynb_checkpoints/
+
+# ---- OS / editor ----
 .DS_Store
+Thumbs.db
 .idea/
 .vscode/
 *.swp
+*.swo
 
-# Local data / outputs (large or generated)
+# ---- Local data / outputs (large or generated) ----
 data/
 outputs/
 logs/
+runs/
+Analysis/scoring_data/
+Competition/dedup_submit_*.json
