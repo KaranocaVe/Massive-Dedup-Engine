@@ -37,6 +37,7 @@ except ImportError:  # MaxCompute Python UDF runtime may not ship MaxFrame.
 
 _WS_RE = re.compile(r"\s+")
 _SHORT_KEY_RE = re.compile(r"[^\w]+", flags=re.UNICODE)
+_TEMPLATE_SPLIT_RE = re.compile(r"[\n\r]+|[。！？!?；;\\.]+")
 
 
 def _normalize_text(text: str) -> str:
@@ -217,7 +218,7 @@ def udtf_extract_lines(row, line_min_len: int, line_max_len: int, max_lines: int
 
     content = _normalize_text(content)
     emitted = 0
-    for raw in content.split("\n"):
+    for raw in _TEMPLATE_SPLIT_RE.split(content):
         s = _normalize_for_lines(raw)
         if not s:
             continue
@@ -289,7 +290,7 @@ def make_template_cleaner(
             content = _normalize_text(content)
             kept = []
             all_norm = []
-            for raw in content.split("\n"):
+            for raw in _TEMPLATE_SPLIT_RE.split(content):
                 s = _normalize_for_lines(raw)
                 if not s:
                     continue
