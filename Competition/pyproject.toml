@@ -3,7 +3,7 @@ name = "massive-dedup-engine-competition"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.11"
 dependencies = [
     "maxframe>=2.5.0",
     "numpy>=1.26.4",
