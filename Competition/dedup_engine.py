@@ -200,6 +200,22 @@ def _minhash_signature(
 
     return min_hashes
 
+def _jaccard_from_sorted_unique(a: np.ndarray, b: np.ndarray) -> float:
+    """Compute Jaccard similarity between two sorted unique uint64 arrays."""
+    if a.size == 0 or b.size == 0:
+        return 0.0
+    # Intersect via searchsorted (faster than np.intersect1d for moderate sizes).
+    idx = np.searchsorted(b, a)
+    mask = idx < b.size
+    if not mask.any():
+        return 0.0
+    idx_clip = np.minimum(idx, b.size - 1)
+    inter = int(np.count_nonzero(mask & (b[idx_clip] == a)))
+    union = int(a.size + b.size - inter)
+    if union <= 0:
+        return 0.0
+    return inter / float(union)
+
 
 # -------------------------
 # Template (E) primitives
@@ -530,6 +546,7 @@ def short_lsh_dedup(
     # Skew control
     bucket_top_k: int = 3,
     top_candidates: int = 3,
+    max_bucket_df: int | None = 200_000,
     compress_iters: int = 8,
 ) -> md.DataFrame:
     """Deduplicate short texts (< short_len) via MinHash LSH candidates + edit-sim verification.
@@ -565,32 +582,59 @@ def short_lsh_dedup(
         ),
     )
 
-    ranked = buckets_df[["bucket_key", "_rid", "content_len"]]
+    k = max(1, int(bucket_top_k))
+    if k > 8:
+        k = 8
 
-    rep_tables = []
-    rep_long = ranked.sort_values(
-        ["bucket_key", "content_len", "_rid"], ascending=[True, False, True]
-    ).drop_duplicates(subset=["bucket_key"], keep="first")[["bucket_key", "_rid"]].rename(
-        columns={"_rid": "rep_rid"}
-    )
-    rep_tables.append(rep_long)
+    base = 4294967296  # 2^32
+    rid32 = (buckets_df["_rid"].astype(np.int64) % base).astype(np.int64)
+    buckets_k = buckets_df.assign(_rid32=rid32)
 
-    if int(bucket_top_k) >= 2:
-        rep_min = ranked.sort_values(["bucket_key", "_rid"], ascending=[True, True]).drop_duplicates(
-            subset=["bucket_key"], keep="first"
-        )[["bucket_key", "_rid"]].rename(columns={"_rid": "rep_rid"})
-        rep_tables.append(rep_min)
+    agg_kwargs: dict[str, md.NamedAgg] = {
+        "df": md.NamedAgg("_rid", "count"),
+        "rep_min": md.NamedAgg("_rid", "min"),
+    }
 
-    extra = max(0, int(bucket_top_k) - 2)
-    for i in range(extra):
-        salt = np.int64(1000003 * (i + 1))
-        tmp = ranked.assign(h=(ranked["_rid"] * np.int64(1103515245) + salt).astype(np.int64))
-        rep_hash = tmp.sort_values(["bucket_key", "h", "_rid"], ascending=[True, True, True]).drop_duplicates(
-            subset=["bucket_key"], keep="first"
-        )[["bucket_key", "_rid"]].rename(columns={"_rid": "rep_rid"})
-        rep_tables.append(rep_hash)
+    # Anchor #2: longest doc in the bucket (max content_len, tie by smaller rid).
+    if k >= 2:
+        max_len = int(short_len)
+        lens = buckets_k["content_len"].astype(np.int64)
+        len_cap = lens.case_when([(lens > max_len, max_len)]).astype(np.int64)
+        len_rank = (max_len - len_cap).astype(np.int64)
+        pack_long = (len_rank * base + buckets_k["_rid32"]).astype(np.int64)
+        buckets_k = buckets_k.assign(_pack_long=pack_long)
+        agg_kwargs["rep_long_pack"] = md.NamedAgg("_pack_long", "min")
 
-    reps = md.concat(rep_tables).drop_duplicates(subset=["bucket_key", "rep_rid"], keep="first")
+    # Anchors #3..K: salted pseudo-random picks in the bucket (deterministic by rid).
+    hmod = 2147483648  # 2^31
+    rid_h = (buckets_k["_rid"].astype(np.int64) % hmod).astype(np.int64)
+    for i in range(max(0, k - 2)):
+        salt = 1000003 * (i + 1)
+        h31 = ((rid_h * 1103515245 + salt) % hmod).astype(np.int64)
+        pack = (h31 * base + buckets_k["_rid32"]).astype(np.int64)
+        col = f"_pack_h{i}"
+        buckets_k = buckets_k.assign(**{col: pack})
+        agg_kwargs[f"rep_h{i}_pack"] = md.NamedAgg(col, "min")
+
+    bucket_agg = buckets_k.groupby("bucket_key").agg(**agg_kwargs).reset_index()
+    if max_bucket_df is not None:
+        bucket_agg = bucket_agg[bucket_agg["df"] <= int(max_bucket_df)]
+
+    reps = [bucket_agg[["bucket_key", "rep_min"]].rename(columns={"rep_min": "rep_rid"})]
+    if k >= 2:
+        reps.append(
+            bucket_agg.assign(rep_rid=(bucket_agg["rep_long_pack"] % base).astype(np.int64))[
+                ["bucket_key", "rep_rid"]
+            ]
+        )
+    for i in range(max(0, k - 2)):
+        col = f"rep_h{i}_pack"
+        reps.append(
+            bucket_agg.assign(rep_rid=(bucket_agg[col] % base).astype(np.int64))[
+                ["bucket_key", "rep_rid"]
+            ]
+        )
+    reps = md.concat(reps).drop_duplicates(subset=["bucket_key", "rep_rid"], keep="first")
     reps = reps.rename(columns={"bucket_key": "bk"})
 
     cand = buckets_df.merge(reps, left_on="bucket_key", right_on="bk", how="inner")[["_rid", "rep_rid"]]
@@ -701,11 +745,11 @@ def udtf_lsh_bands(
         if not process_short:
             return
         text_type = 0
-        perm_a, perm_b, pows3, _ = _get_lsh_params(num_perm, seed)
-        hashes = _char_ngram_hashes(content, n=3, pows=pows3, max_chars=max_chars)
+        perm_a, perm_b, pows2, _, _ = _get_lsh_params(num_perm, seed)
+        hashes = _char_ngram_hashes(content, n=2, pows=pows2, max_chars=max_chars)
     else:
         text_type = 1
-        perm_a, perm_b, _, pows5 = _get_lsh_params(num_perm, seed)
+        perm_a, perm_b, _, _, pows5 = _get_lsh_params(num_perm, seed)
         hashes = _char_ngram_hashes(content, n=5, pows=pows5, max_chars=max_chars)
 
     sig = _minhash_signature(
@@ -758,11 +802,11 @@ def udtf_lsh_bucket_keys(
         if not process_short:
             return
         text_type = 0
-        perm_a, perm_b, pows3, _ = _get_lsh_params(num_perm, seed)
-        hashes = _char_ngram_hashes(content, n=3, pows=pows3, max_chars=max_chars)
+        perm_a, perm_b, pows2, _, _ = _get_lsh_params(num_perm, seed)
+        hashes = _char_ngram_hashes(content, n=2, pows=pows2, max_chars=max_chars)
     else:
         text_type = 1
-        perm_a, perm_b, _, pows5 = _get_lsh_params(num_perm, seed)
+        perm_a, perm_b, _, _, pows5 = _get_lsh_params(num_perm, seed)
         hashes = _char_ngram_hashes(content, n=5, pows=pows5, max_chars=max_chars)
 
     sig = _minhash_signature(hashes, perm_a=perm_a, perm_b=perm_b)
@@ -798,6 +842,11 @@ def lsh_dedup(
     seed: int = 42,
     max_chars: int = 200_000,
     compress_iters: int = 10,
+    verify_jaccard: bool = False,
+    verify_threshold: float = 0.8,
+    verify_top_candidates: int = 2,
+    verify_sample_bits: int = 6,
+    verify_exact_max_len: int = 5000,
 ) -> md.DataFrame:
     """Document-level near-duplicate removal via MinHash LSH voting.
 
@@ -906,11 +955,53 @@ def lsh_dedup(
     votes = cand.groupby(["src", "dst"]).agg(votes=md.NamedAgg("dst", "count")).reset_index()
     edges = votes[votes["votes"] >= int(min_band_votes)]
 
-    parent = (
-        edges.sort_values(["src", "votes", "dst"], ascending=[True, False, True])
-        .drop_duplicates(subset=["src"], keep="first")[["src", "dst"]]
-        .rename(columns={"src": "_rid", "dst": "parent"})
-    )
+    if bool(verify_jaccard) and edges.shape[0] > 0:
+        # Verify top-N candidate parents per doc via Jaccard on (sampled) 5-gram hashes.
+        edges = edges.sort_values(["src", "votes", "dst"], ascending=[True, False, True])
+        edges["cand_rank"] = edges.groupby("src").cumcount()
+        to_verify = edges[edges["cand_rank"] < int(max(1, verify_top_candidates))].rename(
+            columns={"src": "_rid", "dst": "parent"}
+        )
+
+        child_text = df[["_rid", content_col, "content_len"]].rename(
+            columns={content_col: "child_text", "content_len": "child_len"}
+        )
+        parent_text = df[["_rid", content_col, "content_len"]].rename(
+            columns={"_rid": "parent", content_col: "parent_text", "content_len": "parent_len"}
+        )
+        to_verify = to_verify.merge(child_text, on="_rid", how="left")
+        to_verify = to_verify.merge(parent_text, on="parent", how="left")
+
+        verifier = make_jaccard_verifier(
+            threshold=float(verify_threshold),
+            chunk_chars=int(max_chars),
+            sample_bits=int(verify_sample_bits),
+            exact_max_len=int(verify_exact_max_len),
+        )
+        drop_dtypes = pd.Series({"_rid": "int64", "parent": "int64", "drop": "int64"})
+        marks = to_verify.mf.apply_chunk(
+            verifier,
+            output_type="dataframe",
+            dtypes=drop_dtypes,
+            batch_rows=50,
+            skip_infer=True,
+            index=to_verify.index,
+        )
+        to_verify = to_verify.merge(marks, on=["_rid", "parent"], how="left")
+        verified = to_verify[to_verify["drop"] == 1]
+        if verified.shape[0] == 0:
+            parent = edges.head(0)[["src", "dst"]].rename(columns={"src": "_rid", "dst": "parent"})
+        else:
+            parent = (
+                verified.sort_values(["_rid", "votes", "parent"], ascending=[True, False, True])
+                .drop_duplicates(subset=["_rid"], keep="first")[["_rid", "parent"]]
+            )
+    else:
+        parent = (
+            edges.sort_values(["src", "votes", "dst"], ascending=[True, False, True])
+            .drop_duplicates(subset=["src"], keep="first")[["src", "dst"]]
+            .rename(columns={"src": "_rid", "dst": "parent"})
+        )
 
     # Pointer-jumping compression on the parent table itself.
     for _ in range(compress_iters):
@@ -948,12 +1039,19 @@ def dedup_abc(
     short_lsh_min_band_votes: int = 4,
     short_lsh_bucket_top_k: int = 3,
     short_lsh_top_candidates: int = 3,
+    short_lsh_max_bucket_df: int | None = 200_000,
     # LSH
     num_perm: int = 128,
     band_size: int = 4,
     min_band_votes: int = 6,
     lsh_bucket_top_k: int = 3,
     lsh_max_bucket_df: int | None = 20000,
+    # Long-text precision guard
+    long_verify_jaccard: bool = False,
+    long_verify_threshold: float = 0.8,
+    long_verify_top_candidates: int = 2,
+    long_verify_sample_bits: int = 6,
+    long_verify_exact_max_len: int = 5000,
     seed: int = 42,
     max_chars: int = 200_000,
 ) -> md.DataFrame:
@@ -979,6 +1077,7 @@ def dedup_abc(
         max_chars=max_chars,
         bucket_top_k=short_lsh_bucket_top_k,
         top_candidates=short_lsh_top_candidates,
+        max_bucket_df=short_lsh_max_bucket_df,
     )
     return lsh_dedup(
         df,
@@ -990,6 +1089,11 @@ def dedup_abc(
         min_band_votes=min_band_votes,
         bucket_top_k=lsh_bucket_top_k,
         max_bucket_df=lsh_max_bucket_df,
+        verify_jaccard=long_verify_jaccard,
+        verify_threshold=long_verify_threshold,
+        verify_top_candidates=long_verify_top_candidates,
+        verify_sample_bits=long_verify_sample_bits,
+        verify_exact_max_len=long_verify_exact_max_len,
         seed=seed,
         max_chars=max_chars,
     )
@@ -1001,6 +1105,7 @@ def dedup_abc(
 
 
 _CACHED_POWS5 = None
+_CACHED_POWS2 = None
 _CACHED_POWS3 = None
 _CACHED_LSH_PERMS = None
 
@@ -1054,6 +1159,7 @@ def remove_contained_children(
     max_chars: int = 200_000,
     verify_exact: bool = False,
     candidate_ratio: float = 0.6,
+    verify_top_k: int = 1,
 ) -> md.DataFrame:
     """Remove (delete) contained child documents, keep parents.
 
@@ -1143,7 +1249,16 @@ def remove_contained_children(
     candidates = candidates.sort_values(
         ["_rid", "ratio_est", "shared_cnt", "parent_len"],
         ascending=[True, False, False, False],
-    ).drop_duplicates(subset=["_rid"], keep="first")
+    )
+
+    if verify_exact:
+        top_k = int(verify_top_k)
+        if top_k <= 0:
+            top_k = 1
+        candidates["cand_rank"] = candidates.groupby("_rid").cumcount()
+        candidates = candidates[candidates["cand_rank"] < top_k]
+    else:
+        candidates = candidates.drop_duplicates(subset=["_rid"], keep="first")
 
     if verify_exact:
         verifier = make_containment_verifier(
@@ -1166,7 +1281,7 @@ def remove_contained_children(
             skip_infer=True,
             index=to_verify.index,
         )
-        contained = marks[marks["drop"] == 1][["_rid"]]
+        contained = marks[marks["drop"] == 1][["_rid"]].drop_duplicates(subset=["_rid"], keep="first")
     else:
         contained = candidates[["_rid"]]
 
@@ -1261,9 +1376,117 @@ def make_containment_verifier(
     return _verify_chunk
 
 
-def _get_lsh_params(num_perm: int, seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def make_jaccard_verifier(
+    *,
+    threshold: float = 0.8,
+    chunk_chars: int = 200_000,
+    sample_bits: int = 6,
+    exact_max_len: int = 5000,
+) -> Callable:
+    """Chunk UDF: compute Jaccard(child, parent) >= threshold using mixed 5-gram hashes.
+
+    Expected input columns:
+      _rid, parent, child_text, parent_text, child_len, parent_len
+
+    Returns columns:
+      _rid, parent, drop (int 0/1)
+    """
+
+    @with_resource_libraries("dedup_engine.py")
+    def _verify_chunk(pdf):
+        global _CACHED_POWS5
+
+        if _CACHED_POWS5 is None:
+            _CACHED_POWS5 = _poly_pows(5)
+        pows5 = _CACHED_POWS5
+
+        thr = float(threshold)
+        win = int(chunk_chars)
+        sb_default = int(sample_bits)
+        if sb_default < 0:
+            sb_default = 0
+        if sb_default > 20:
+            sb_default = 20
+        exact_max = int(exact_max_len)
+        if exact_max < 0:
+            exact_max = 0
+
+        # Cache per (parent_id, sample_bits) to reuse parent sets within the chunk.
+        parent_cache: dict[tuple[int, int], np.ndarray] = {}
+
+        out = pdf[["_rid", "parent"]].copy()
+        drops: list[int] = []
+        for _, r in pdf.iterrows():
+            rid = int(r.get("_rid"))
+            pid = r.get("parent")
+            try:
+                pid_i = int(pid) if pid is not None else -1
+            except Exception:
+                pid_i = -1
+            child = r.get("child_text") or ""
+            parent = r.get("parent_text") or ""
+            child_len = r.get("child_len")
+            parent_len = r.get("parent_len")
+            try:
+                clen = int(child_len) if child_len is not None else 0
+            except Exception:
+                clen = 0
+            try:
+                plen = int(parent_len) if parent_len is not None else 0
+            except Exception:
+                plen = 0
+
+            if not isinstance(child, str) or not isinstance(parent, str) or pid_i < 0:
+                drops.append(0)
+                continue
+
+            # For small docs, do exact set Jaccard (sample_bits=0) for stability.
+            sb = 0 if max(clen, plen) <= exact_max else sb_default
+
+            child_h = _sampled_mixed_char_ngrams(
+                child,
+                n=5,
+                pows=pows5,
+                sample_bits=sb,
+                chunk_chars=win,
+            )
+            if child_h.size == 0:
+                drops.append(0)
+                continue
+
+            key = (pid_i, sb)
+            parent_h = parent_cache.get(key)
+            if parent_h is None:
+                parent_h = _sampled_mixed_char_ngrams(
+                    parent,
+                    n=5,
+                    pows=pows5,
+                    sample_bits=sb,
+                    chunk_chars=win,
+                )
+                parent_cache[key] = parent_h
+            if parent_h.size == 0:
+                drops.append(0)
+                continue
+
+            j = _jaccard_from_sorted_unique(child_h, parent_h)
+            drops.append(int(j >= thr))
+
+        out["drop"] = np.asarray(drops, dtype="int64")
+        return out[["_rid", "parent", "drop"]]
+
+    return _verify_chunk
+
+
+def _get_lsh_params(
+    num_perm: int,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build / reuse expensive constants in MaxCompute UDF runtime."""
-    global _CACHED_POWS3, _CACHED_POWS5, _CACHED_LSH_PERMS
+    global _CACHED_POWS2, _CACHED_POWS3, _CACHED_POWS5, _CACHED_LSH_PERMS
+
+    if _CACHED_POWS2 is None:
+        _CACHED_POWS2 = _poly_pows(2)
 
     if _CACHED_POWS3 is None:
         _CACHED_POWS3 = _poly_pows(3)
@@ -1275,4 +1498,4 @@ def _get_lsh_params(num_perm: int, seed: int) -> tuple[np.ndarray, np.ndarray, n
         _CACHED_LSH_PERMS = ((num_perm, seed), perm_a, perm_b)
 
     _, perm_a, perm_b = _CACHED_LSH_PERMS
-    return perm_a, perm_b, _CACHED_POWS3, _CACHED_POWS5
+    return perm_a, perm_b, _CACHED_POWS2, _CACHED_POWS3, _CACHED_POWS5
