@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -20,7 +21,48 @@ def _iter_code_cells(nb: dict) -> list[tuple[int, str]]:
     return out
 
 
+def _load_dotenv_if_present() -> None:
+    candidates = [
+        os.path.join(os.getcwd(), ".env"),
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env")),
+    ]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line.startswith("export "):
+                        line = line[len("export ") :].lstrip()
+                    if "=" not in line:
+                        continue
+                    key, value = line.split("=", 1)
+                    key = key.strip()
+                    value = value.strip()
+                    if not key or key in os.environ:
+                        continue
+                    if len(value) >= 2 and (
+                        (value[0] == value[-1] == '"') or (value[0] == value[-1] == "'")
+                    ):
+                        value = value[1:-1]
+                    os.environ[key] = value
+        except OSError:
+            pass
+        break
+
+
 def main() -> int:
+    _load_dotenv_if_present()
+
+    if sys.version_info[:2] != (3, 11):
+        raise RuntimeError(
+            "MaxCompute MaxFrame Python runtime supports cp311 (and legacy cp37/cp27). "
+            "Please run this script with Python 3.11, e.g. `.venv311/bin/python`."
+        )
+
     parser = argparse.ArgumentParser(description="Execute a .ipynb file as a Python script.")
     parser.add_argument("notebook", type=Path, help="Path to .ipynb")
     parser.add_argument(
@@ -57,4 +99,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

@@ -37,7 +37,19 @@ except ImportError:  # MaxCompute Python UDF runtime may not ship MaxFrame.
 
 _WS_RE = re.compile(r"\s+")
 _SHORT_KEY_RE = re.compile(r"[^\w]+", flags=re.UNICODE)
+_SHORT_KEY_DIGIT_RE = re.compile(r"\d+")
 _TEMPLATE_SPLIT_RE = re.compile(r"[\n\r]+|[。！？!?；;\\.]+")
+_TEMPLATE_HASH_DIGIT_RE = re.compile(r"\d+")
+_BOILERPLATE_KW_RE = re.compile(
+    r"(?:"
+    r"copyright|all\s+rights\s+reserved|cookies?|privacy|terms|dmca|"
+    r"icp|备案|公网安备|版权所有|免责声明|隐私|条款|关于我们|联系我们|网站地图|"
+    r"首页|登录|注册|订阅|会员|app下载|客户端|返回顶部|分享到|阅读原文|点击查看|点击下载"
+    r")",
+    flags=re.IGNORECASE,
+)
+_BOILERPLATE_SEP_RE = re.compile(r"(?:\|{2,}|={3,}|-{3,}|_{3,}|>{2,}|»|›)")
+_ALPHA_CJK_RE = re.compile(r"[A-Za-z\u4e00-\u9fff]")
 
 
 def _normalize_text(text: str) -> str:
@@ -55,6 +67,66 @@ def _normalize_for_lines(line: str) -> str:
     return _WS_RE.sub(" ", line)
 
 
+def _is_boundary_boilerplate(seg: str) -> bool:
+    """Heuristic: identify likely boilerplate segments near doc boundaries.
+
+    Motivation: A-type detection points can wrap the same core content with *diverse*
+    (sometimes low-frequency) templates. Pure frequency-based template mining may miss
+    these. This heuristic is intentionally applied only near boundaries in the cleaner.
+    """
+    if not seg:
+        return True
+
+    s = seg.strip()
+    if not s:
+        return True
+
+    # Very short fragments are rarely useful as main content when they appear near boundaries.
+    if len(s) <= 3:
+        return True
+
+    if _BOILERPLATE_KW_RE.search(s) is not None:
+        return True
+
+    # Common navigation separators / rulers.
+    if _BOILERPLATE_SEP_RE.search(s) is not None:
+        return True
+
+    if s.count("|") >= 2 or s.count(">") >= 2:
+        return True
+
+    # If the segment is mostly non-letter symbols (e.g., menus, breadcrumbs),
+    # treat it as boilerplate. Keep this conservative to avoid dropping short
+    # genuine sentences.
+    if len(s) <= 160:
+        alpha = 0
+        for _ in _ALPHA_CJK_RE.finditer(s):
+            alpha += 1
+        if alpha == 0:
+            return True
+        if alpha / float(len(s)) < 0.28:
+            return True
+
+    return False
+
+
+def _normalize_for_template_hash(line: str) -> str:
+    """Normalize a candidate template line for hashing.
+
+    Goal: treat small dynamic parts (e.g., years / counters) as equivalent so
+    frequency counting is more robust, improving A/E recall.
+    """
+    # NOTE: Callers pass a _normalize_for_lines()-normalized string (trimmed +
+    # whitespace-collapsed). Keep this function lightweight as it runs on every
+    # extracted segment.
+    s = line
+    if not s:
+        return ""
+    s = s.lower()
+    s = _TEMPLATE_HASH_DIGIT_RE.sub("0", s)
+    return s
+
+
 def _normalize_for_signature(text: str) -> str:
     text = _normalize_text(text)
     return text.strip()
@@ -65,6 +137,7 @@ def _short_dedup_key(text: str) -> str:
     text = _normalize_text(text).lower()
     text = _WS_RE.sub("", text)
     key = _SHORT_KEY_RE.sub("", text)
+    key = _SHORT_KEY_DIGIT_RE.sub("0", key)
     if key:
         return key
     # Fallback for punctuation / symbol-only short texts: bucket by length to avoid huge groups.
@@ -224,7 +297,9 @@ def _jaccard_from_sorted_unique(a: np.ndarray, b: np.ndarray) -> float:
 
 @with_resource_libraries("dedup_engine.py")
 @with_python_requirements("xxhash")
-def udtf_extract_lines(row, line_min_len: int, line_max_len: int, max_lines: int):
+def udtf_extract_lines(
+    row, line_min_len: int, line_max_len: int, max_lines: int, min_doc_len: int = 0
+):
     """Yield (line_hash,) for candidate template lines."""
     import xxhash
 
@@ -233,6 +308,8 @@ def udtf_extract_lines(row, line_min_len: int, line_max_len: int, max_lines: int
         return
 
     content = _normalize_text(content)
+    if int(min_doc_len) > 0 and len(content) < int(min_doc_len):
+        return
     emitted = 0
     for raw in _TEMPLATE_SPLIT_RE.split(content):
         s = _normalize_for_lines(raw)
@@ -240,7 +317,10 @@ def udtf_extract_lines(row, line_min_len: int, line_max_len: int, max_lines: int
             continue
         # Heuristic bounds: avoid tiny noise and ultra-long paragraphs.
         if int(line_min_len) <= len(s) <= int(line_max_len):
-            h = xxhash.xxh64_intdigest(s.encode("utf-8"))
+            key = _normalize_for_template_hash(s)
+            if not key:
+                continue
+            h = xxhash.xxh64_intdigest(key.encode("utf-8"))
             yield (np.int64(np.uint64(h)),)
             emitted += 1
             if emitted >= int(max_lines):
@@ -257,6 +337,7 @@ def discover_template_hashes(
     line_min_len: int = 20,
     line_max_len: int = 400,
     max_lines_per_doc: int = 200,
+    min_doc_len: int = 200,
     seed: int = 42,
 ) -> set[int]:
     """Discover high-frequency line hashes (templates) from a sample and fetch to client."""
@@ -265,7 +346,7 @@ def discover_template_hashes(
         udtf_extract_lines,
         dtypes={"line_hash": np.int64},
         raw=True,
-        args=(line_min_len, line_max_len, max_lines_per_doc),
+        args=(line_min_len, line_max_len, max_lines_per_doc, min_doc_len),
     )
 
     counts_df = (
@@ -287,6 +368,9 @@ def make_template_cleaner(
     line_min_len: int = 20,
     line_max_len: int = 400,
     short_len: int = 200,
+    skip_short_docs: bool = True,
+    boilerplate_head_segs: int = 80,
+    boilerplate_tail_segs: int = 80,
 ) -> Callable:
     """Create an apply_chunk UDF that removes template lines by hash.
 
@@ -300,21 +384,41 @@ def make_template_cleaner(
     def _clean_chunk(pdf):
         import xxhash
 
-        def clean_one(content):
-            if not isinstance(content, str) or not content:
+        def clean_one_raw(raw: str) -> str:
+            if not isinstance(raw, str) or not raw:
                 return ""
-            content = _normalize_text(content)
+            if skip_short_docs and 0 < len(raw) < int(short_len):
+                return raw
+
+            segs = []
+            for seg in _TEMPLATE_SPLIT_RE.split(raw):
+                s = _normalize_for_lines(seg)
+                if s:
+                    segs.append(s)
+
+            if not segs:
+                return ""
+
+            n = len(segs)
+            head = max(0, int(boilerplate_head_segs))
+            tail = max(0, int(boilerplate_tail_segs))
+
             kept = []
             all_norm = []
-            for raw in _TEMPLATE_SPLIT_RE.split(content):
-                s = _normalize_for_lines(raw)
-                if not s:
-                    continue
+            for i, s in enumerate(segs):
                 all_norm.append(s)
+
+                # Boundary-only boilerplate stripping (improves A recall even when the
+                # template is not globally frequent enough to be mined).
+                if (i < head or i >= n - tail) and _is_boundary_boilerplate(s):
+                    continue
+
                 if line_min_len <= len(s) <= line_max_len:
-                    h = xxhash.xxh64_intdigest(s.encode("utf-8"))
-                    if int(np.int64(np.uint64(h))) in template_hashes_frozen:
-                        continue
+                    key = _normalize_for_template_hash(s)
+                    if key:
+                        h = xxhash.xxh64_intdigest(key.encode("utf-8"))
+                        if int(np.int64(np.uint64(h))) in template_hashes_frozen:
+                            continue
                 kept.append(s)
             # Avoid turning a whole document into empty text (which can cause
             # unintended all-drop in A/B/C scoring when a group is fully removed).
@@ -323,10 +427,16 @@ def make_template_cleaner(
             return "\n".join(kept).strip()
 
         out = pdf.copy()
-        out["content_clean"] = out["content"].map(clean_one)
-        out["content_len"] = out["content_clean"].map(
+        # NOTE: `content_len` is used downstream to decide the spec's short/long
+        # branch (<200 vs >=200 chars). Use the raw normalized length so template
+        # cleaning cannot flip short docs into the long-text pipeline (or vice versa).
+        out["_raw_norm"] = out["content"].map(
+            lambda x: _normalize_for_signature(x) if isinstance(x, str) else ""
+        )
+        out["content_len"] = out["_raw_norm"].map(
             lambda x: len(x) if isinstance(x, str) else 0
         )
+        out["content_clean"] = out["_raw_norm"].map(clean_one_raw)
         out["content_hash"] = out["content_clean"].map(
             lambda x: np.int64(np.uint64(xxhash.xxh64_intdigest(x.encode("utf-8"))))
             if isinstance(x, str)
@@ -543,6 +653,7 @@ def short_lsh_dedup(
     min_band_votes: int = 4,
     seed: int = 42,
     max_chars: int = 200_000,
+    short_ngram_n: int = 3,
     # Skew control
     bucket_top_k: int = 3,
     top_candidates: int = 3,
@@ -579,6 +690,7 @@ def short_lsh_dedup(
             max_chars,
             num_perm,
             seed,
+            int(short_ngram_n),
         ),
     )
 
@@ -684,10 +796,14 @@ def short_lsh_dedup(
         out = md.concat([long_df.drop(columns=["_rid"]), short_df.drop(columns=["_rid"])])
         return out.reset_index(drop=True)
 
+    # IMPORTANT: EditSim>=threshold is **not transitive**. Picking a single "best"
+    # parent by votes can fragment a true connected component into multiple roots,
+    # hurting C recall. Prefer the *smallest* verified parent id per child, which
+    # empirically improves connectivity and converges quickly under pointer-jumping.
     parent = (
-        verified.sort_values(["_rid", "votes", "rep_rid"], ascending=[True, False, True])
-        .drop_duplicates(subset=["_rid"], keep="first")[["_rid", "rep_rid"]]
-        .rename(columns={"rep_rid": "parent"})
+        verified.groupby("_rid")
+        .agg(parent=md.NamedAgg("rep_rid", "min"))
+        .reset_index()
     )
 
     for _ in range(int(compress_iters)):
@@ -731,6 +847,7 @@ def udtf_lsh_bands(
     max_chars: int,
     num_perm: int,
     seed: int,
+    short_ngram_n: int = 3,
 ):
     """Yield (text_type, band_idx, band_hash, _rid, content_len) for LSH voting."""
     import xxhash
@@ -745,8 +862,16 @@ def udtf_lsh_bands(
         if not process_short:
             return
         text_type = 0
-        perm_a, perm_b, pows2, _, _ = _get_lsh_params(num_perm, seed)
-        hashes = _char_ngram_hashes(content, n=2, pows=pows2, max_chars=max_chars)
+        # Short texts are judged by edit similarity (Levenshtein). We use a
+        # char n-gram MinHash as a *candidate generator* (recall), then verify
+        # with exact Levenshtein at the spec threshold.
+        perm_a, perm_b, pows2, pows3, _ = _get_lsh_params(num_perm, seed)
+        n = int(short_ngram_n)
+        if n == 2:
+            hashes = _char_ngram_hashes(content, n=2, pows=pows2, max_chars=max_chars)
+        else:
+            # Default to trigram (n=3) for better bucket purity.
+            hashes = _char_ngram_hashes(content, n=3, pows=pows3, max_chars=max_chars)
     else:
         text_type = 1
         perm_a, perm_b, _, _, pows5 = _get_lsh_params(num_perm, seed)
@@ -783,6 +908,7 @@ def udtf_lsh_bucket_keys(
     max_chars: int,
     num_perm: int,
     seed: int,
+    short_ngram_n: int = 3,
 ):
     """Yield (bucket_key, _rid, content_len) for LSH voting.
 
@@ -802,8 +928,13 @@ def udtf_lsh_bucket_keys(
         if not process_short:
             return
         text_type = 0
-        perm_a, perm_b, pows2, _, _ = _get_lsh_params(num_perm, seed)
-        hashes = _char_ngram_hashes(content, n=2, pows=pows2, max_chars=max_chars)
+        # Same rationale as `udtf_lsh_bands` (see its comment).
+        perm_a, perm_b, pows2, pows3, _ = _get_lsh_params(num_perm, seed)
+        n = int(short_ngram_n)
+        if n == 2:
+            hashes = _char_ngram_hashes(content, n=2, pows=pows2, max_chars=max_chars)
+        else:
+            hashes = _char_ngram_hashes(content, n=3, pows=pows3, max_chars=max_chars)
     else:
         text_type = 1
         perm_a, perm_b, _, _, pows5 = _get_lsh_params(num_perm, seed)
@@ -839,8 +970,10 @@ def lsh_dedup(
     min_band_votes: int = 6,
     bucket_top_k: int = 3,
     max_bucket_df: int | None = 20000,
+    len_ratio_min: float = 0.0,
     seed: int = 42,
     max_chars: int = 200_000,
+    short_ngram_n: int = 3,
     compress_iters: int = 10,
     verify_jaccard: bool = False,
     verify_threshold: float = 0.8,
@@ -873,6 +1006,7 @@ def lsh_dedup(
             max_chars,
             num_perm,
             seed,
+            int(short_ngram_n),
         ),
     )
 
@@ -954,6 +1088,19 @@ def lsh_dedup(
 
     votes = cand.groupby(["src", "dst"]).agg(votes=md.NamedAgg("dst", "count")).reset_index()
     edges = votes[votes["votes"] >= int(min_band_votes)]
+
+    if float(len_ratio_min) > 0.0 and edges.shape[0] > 0:
+        # Cheap precision guard: long near-dups tend to have similar cleaned lengths.
+        # This helps when we relax LSH thresholds for better recall (A/B).
+        lens = df[["_rid", "content_len"]].rename(columns={"_rid": "id", "content_len": "len"}).astype(
+            np.int64
+        )
+        edges = edges.merge(lens.rename(columns={"id": "src", "len": "src_len"}), on="src", how="left")
+        edges = edges.merge(lens.rename(columns={"id": "dst", "len": "dst_len"}), on="dst", how="left")
+        min_len = edges["src_len"].case_when([(edges["src_len"] > edges["dst_len"], edges["dst_len"])])
+        max_len = edges["src_len"].case_when([(edges["src_len"] < edges["dst_len"], edges["dst_len"])])
+        ratio = min_len.astype(np.float64) / max_len.astype(np.float64)
+        edges = edges[ratio >= float(len_ratio_min)][["src", "dst", "votes"]]
 
     if bool(verify_jaccard) and edges.shape[0] > 0:
         # Verify top-N candidate parents per doc via Jaccard on (sampled) 5-gram hashes.
@@ -1037,6 +1184,7 @@ def dedup_abc(
     short_lsh_num_perm: int = 64,
     short_lsh_band_size: int = 4,
     short_lsh_min_band_votes: int = 4,
+    short_lsh_ngram_n: int = 3,
     short_lsh_bucket_top_k: int = 3,
     short_lsh_top_candidates: int = 3,
     short_lsh_max_bucket_df: int | None = 200_000,
@@ -1052,12 +1200,13 @@ def dedup_abc(
     long_verify_top_candidates: int = 2,
     long_verify_sample_bits: int = 6,
     long_verify_exact_max_len: int = 5000,
+    long_len_ratio_min: float = 0.0,
     seed: int = 42,
     max_chars: int = 200_000,
 ) -> md.DataFrame:
     """Run C (short) then A/B (long) document-level dedup.
 
-    - Short texts: short_key_hash + edit-sim verification (no LSH to avoid over-merge).
+    - Short texts: short_key_hash + (optional) short MinHash-LSH candidates + edit-sim verification.
     - Long texts: MinHash LSH band-voting.
     """
     df = short_key_dedup(
@@ -1075,6 +1224,7 @@ def dedup_abc(
         min_band_votes=short_lsh_min_band_votes,
         seed=seed,
         max_chars=max_chars,
+        short_ngram_n=short_lsh_ngram_n,
         bucket_top_k=short_lsh_bucket_top_k,
         top_candidates=short_lsh_top_candidates,
         max_bucket_df=short_lsh_max_bucket_df,
@@ -1089,6 +1239,7 @@ def dedup_abc(
         min_band_votes=min_band_votes,
         bucket_top_k=lsh_bucket_top_k,
         max_bucket_df=lsh_max_bucket_df,
+        len_ratio_min=long_len_ratio_min,
         verify_jaccard=long_verify_jaccard,
         verify_threshold=long_verify_threshold,
         verify_top_candidates=long_verify_top_candidates,

@@ -48,6 +48,41 @@ def _ensure_mc_endpoint(env: dict[str, str]) -> None:
         env["MC_ENDPOINT"] = DEFAULT_MC_ENDPOINT
 
 
+def _load_dotenv_if_present() -> None:
+    # Convenience: allow running without manually `export`-ing secrets.
+    # The notebook reads from environment; this keeps CLI usage consistent.
+    candidates = [
+        os.path.join(os.getcwd(), ".env"),
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env")),
+    ]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line.startswith("export "):
+                        line = line[len("export ") :].lstrip()
+                    if "=" not in line:
+                        continue
+                    key, value = line.split("=", 1)
+                    key = key.strip()
+                    value = value.strip()
+                    if not key or key in os.environ:
+                        continue
+                    if len(value) >= 2 and (
+                        (value[0] == value[-1] == '"') or (value[0] == value[-1] == "'")
+                    ):
+                        value = value[1:-1]
+                    os.environ[key] = value
+        except OSError:
+            pass
+        break
+
+
 def _make_odps() -> ODPS:
     access_id = os.getenv("MC_ACCESS_ID")
     access_key = os.getenv("MC_ACCESS_KEY")
@@ -393,6 +428,8 @@ def _run_attempt(
 
 
 def main() -> int:
+    _load_dotenv_if_present()
+
     parser = argparse.ArgumentParser(description="Submit 100g MaxFrame job and monitor overnight.")
     parser.add_argument(
         "--notebook",
