@@ -16,7 +16,7 @@ ENDPOINT = os.getenv("MC_ENDPOINT", "")
 
 TABLE = os.getenv(
     "MC_TABLE",
-    "bigdata_public_dataset.tianchi_dedup_2025.web_content_input_table",
+    "bigdata_public_dataset.tianchi_dedup_2025.web_content_input_table_1g",
 )
 OUTPUT_DIR = os.getenv("OUTPUT_DIR", "./data_1g")
 SHARD_ROWS = int(os.getenv("SHARD_ROWS", "200000"))  # rows per local file

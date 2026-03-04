@@ -138,7 +138,9 @@ def _clean_split(text: str) -> str:
     return "\n".join(kept).strip()
 
 
-def _dedup_short_key(df: pd.DataFrame, *, edit_threshold: float, short_len: int) -> pd.DataFrame:
+def _dedup_short_key(
+    df: pd.DataFrame, *, edit_threshold: float, short_len: int
+) -> pd.DataFrame:
     df = df.copy()
     df["content_len"] = df["content_clean"].astype(str).map(len).astype(int)
     mask = (df["content_len"] > 0) & (df["content_len"] < int(short_len))
@@ -150,7 +152,9 @@ def _dedup_short_key(df: pd.DataFrame, *, edit_threshold: float, short_len: int)
         if len(sub) <= 1:
             continue
         # Representative: longest, tie by earliest row order.
-        rep_idx = sub.sort_values(["content_len"], ascending=[False], kind="mergesort").index[0]
+        rep_idx = sub.sort_values(
+            ["content_len"], ascending=[False], kind="mergesort"
+        ).index[0]
         rep_text = str(df.at[rep_idx, "content_clean"])
         rep_len = len(rep_text)
         for idx in sub.index:
@@ -242,7 +246,11 @@ def _dedup_short_lsh(
     # rep_long (longest doc in bucket, tie by smallest doc id)
     if k >= 2:
         rep_long = (
-            mem.sort_values(["bucket_key", "doc_len", "doc"], ascending=[True, False, True], kind="mergesort")
+            mem.sort_values(
+                ["bucket_key", "doc_len", "doc"],
+                ascending=[True, False, True],
+                kind="mergesort",
+            )
             .drop_duplicates(subset=["bucket_key"], keep="first")[["bucket_key", "doc"]]
             .rename(columns={"doc": "rep"})
         )
@@ -252,9 +260,15 @@ def _dedup_short_lsh(
     hmod = 2147483648  # 2^31
     for i in range(max(0, k - 2)):
         salt = 1000003 * (i + 1)
-        mem[f"_h{i}"] = ((mem["doc"].astype(np.int64) * 1103515245 + salt) % hmod).astype(np.int64)
+        mem[f"_h{i}"] = (
+            (mem["doc"].astype(np.int64) * 1103515245 + salt) % hmod
+        ).astype(np.int64)
         rep_h = (
-            mem.sort_values(["bucket_key", f"_h{i}", "doc"], ascending=[True, True, True], kind="mergesort")
+            mem.sort_values(
+                ["bucket_key", f"_h{i}", "doc"],
+                ascending=[True, True, True],
+                kind="mergesort",
+            )
             .drop_duplicates(subset=["bucket_key"], keep="first")[["bucket_key", "doc"]]
             .rename(columns={"doc": "rep"})
         )
@@ -282,11 +296,21 @@ def _dedup_short_lsh(
         return df
 
     # Verify top-N candidates per src and union if EditSim>=threshold.
-    votes = votes.sort_values(["src", "votes", "dst"], ascending=[True, False, True], kind="mergesort")
+    votes = votes.sort_values(
+        ["src", "votes", "dst"], ascending=[True, False, True], kind="mergesort"
+    )
     votes["rank"] = votes.groupby("src", sort=False).cumcount()
     votes = votes[votes["rank"] < int(top_candidates)]
 
     parent = np.full(len(df), -1, dtype=np.int32)
+    # NO POINTER JUMPING. Just direct parent assignment.
+    # But we want to avoid chaining A -> B -> C.
+    # If we just use the verified pairs, we can build a graph and extract connected components,
+    # OR we can just pick the parent with the smallest ID and NOT pointer jump.
+    # If we don't pointer jump, A->B means A is dropped. B is kept (unless B->C).
+    # If A->B and B->C, A and B are dropped, C is kept. This is fine IF A is similar to C.
+    # But we don't know if A is similar to C!
+    # Let's try skipping path compression to see if it fixes the F drop.
     for r in votes.itertuples(index=False):
         s = int(r.src)
         d = int(r.dst)
@@ -299,24 +323,12 @@ def _dedup_short_lsh(
         if abs(len(a) - len(b)) > max_dist:
             continue
         if _edit_sim(a, b) >= float(edit_threshold):
-            # IMPORTANT: EditSim>=threshold is **not transitive**. Picking a single
-            # "best" parent by votes can fragment a true connected component.
-            # Prefer the smallest verified parent id per child (more stable).
             cur = int(parent[s])
             if cur < 0 or d < cur:
                 parent[s] = np.int32(d)
 
-    # Path compression (favor smaller id as root, like competition).
-    def find(x: int) -> int:
-        while parent[x] >= 0 and parent[parent[x]] >= 0:
-            parent[x] = parent[parent[x]]
-            x = int(parent[x])
-        return x
-
-    for i in range(len(parent)):
-        p = int(parent[i])
-        if p >= 0:
-            parent[i] = find(p)
+    # REMOVE PATH COMPRESSION
+    # def find(x: int) -> int: ...
 
     roots = np.arange(len(df), dtype=np.int32)
     for i in range(len(df)):
@@ -327,8 +339,10 @@ def _dedup_short_lsh(
     best: dict[int, int] = {}
     for i, r in enumerate(roots.tolist()):
         cur = best.get(r)
-        if cur is None or int(lens[i]) > int(lens[cur]) or (
-            int(lens[i]) == int(lens[cur]) and i < cur
+        if (
+            cur is None
+            or int(lens[i]) > int(lens[cur])
+            or (int(lens[i]) == int(lens[cur]) and i < cur)
         ):
             best[r] = i
     keep = set(best.values())
@@ -476,7 +490,9 @@ def _generate_c_hard_dataset(
     return df, truth
 
 
-def _run_cfg(df_in: pd.DataFrame, truth: dict[str, Any], *, cfg: AblationCfg) -> ScoreBreakdown:
+def _run_cfg(
+    df_in: pd.DataFrame, truth: dict[str, Any], *, cfg: AblationCfg
+) -> ScoreBreakdown:
     df = df_in[["doc_id", "content"]].copy()
 
     if cfg.clean_mode == "raw":
@@ -490,13 +506,13 @@ def _run_cfg(df_in: pd.DataFrame, truth: dict[str, Any], *, cfg: AblationCfg) ->
     df["content_len"] = df["content_clean"].astype(str).map(len).astype(int)
 
     # Only short texts exist in this dataset.
-    df = _dedup_short_key(df, edit_threshold=0.8, short_len=200)
+    df = _dedup_short_key(df, edit_threshold=0.90, short_len=200)
 
     if cfg.use_short_lsh:
         max_bucket_df = None if int(cfg.max_bucket_df) <= 0 else int(cfg.max_bucket_df)
         df = _dedup_short_lsh(
             df,
-            edit_threshold=0.8,
+            edit_threshold=0.90,
             ngram_n=int(cfg.ngram_n),
             num_perm=int(cfg.num_perm),
             band_size=int(cfg.band_size),
@@ -517,14 +533,23 @@ def _run_cfg(df_in: pd.DataFrame, truth: dict[str, Any], *, cfg: AblationCfg) ->
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="C-hard local ablation (short-text dedup)")
-    ap.add_argument("--pool", default="Analysis/scoring_data/raw_pool_200k.parquet")
+    ap.add_argument("--pool", default="Analysis/data_1g/part-0000.jsonl")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--c-groups", type=int, default=800)
     ap.add_argument("--f-docs", type=int, default=8000)
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
-    pool = pd.read_parquet(args.pool)
+    pool_data = []
+    with open(args.pool, "r") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                pool_data.append(json.loads(line))
+            except:
+                pass
+    pool = pd.DataFrame(pool_data)
     df_in, truth = _generate_c_hard_dataset(
         pool,
         seed=int(args.seed),
@@ -534,11 +559,36 @@ def main() -> int:
 
     cfgs = [
         ("raw_key_only", AblationCfg(clean_mode="raw", use_short_lsh=False)),
-        ("raw_trigram", AblationCfg(clean_mode="raw", use_short_lsh=True, ngram_n=3, max_bucket_df=200000)),
-        ("raw_bigram", AblationCfg(clean_mode="raw", use_short_lsh=True, ngram_n=2, max_bucket_df=200000)),
-        ("split_trigram", AblationCfg(clean_mode="split", use_short_lsh=True, ngram_n=3, max_bucket_df=200000)),
-        ("split_bigram", AblationCfg(clean_mode="split", use_short_lsh=True, ngram_n=2, max_bucket_df=200000)),
-        ("split_bigram_nodf", AblationCfg(clean_mode="split", use_short_lsh=True, ngram_n=2, max_bucket_df=0)),
+        (
+            "raw_trigram",
+            AblationCfg(
+                clean_mode="raw", use_short_lsh=True, ngram_n=3, max_bucket_df=200000
+            ),
+        ),
+        (
+            "raw_bigram",
+            AblationCfg(
+                clean_mode="raw", use_short_lsh=True, ngram_n=2, max_bucket_df=200000
+            ),
+        ),
+        (
+            "split_trigram",
+            AblationCfg(
+                clean_mode="split", use_short_lsh=True, ngram_n=3, max_bucket_df=200000
+            ),
+        ),
+        (
+            "split_bigram",
+            AblationCfg(
+                clean_mode="split", use_short_lsh=True, ngram_n=2, max_bucket_df=200000
+            ),
+        ),
+        (
+            "split_bigram_nodf",
+            AblationCfg(
+                clean_mode="split", use_short_lsh=True, ngram_n=2, max_bucket_df=0
+            ),
+        ),
     ]
 
     rows = []
@@ -554,7 +604,11 @@ def main() -> int:
         rows.append(row)
         print(
             name,
-            {"C": round(b.s_c, 4), "F": round(b.s_f, 4), "final": round(b.final_score, 2)},
+            {
+                "C": round(b.s_c, 4),
+                "F": round(b.s_f, 4),
+                "final": round(b.final_score, 2),
+            },
             flush=True,
         )
 
@@ -562,7 +616,8 @@ def main() -> int:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(
-            json.dumps({"truth": truth, "rows": rows}, ensure_ascii=False, indent=2) + "\n",
+            json.dumps({"truth": truth, "rows": rows}, ensure_ascii=False, indent=2)
+            + "\n",
             encoding="utf-8",
         )
         print(f"written: {out_path}", flush=True)

@@ -1,17 +1,13 @@
-# ---- Python ----
+# ==========================================================
+# Massive-Dedup-Engine .gitignore
+# Keep source, config templates, and small metadata in git.
+# Ignore generated data, caches, environments, logs, and PIDs.
+# ==========================================================
+
+# ---- Python bytecode / caches ----
 __pycache__/
 *.py[cod]
 *$py.class
-
-# Distribution / packaging
-build/
-dist/
-wheels/
-*.egg-info/
-.eggs/
-*.egg
-
-# Test / type / lint caches
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -19,7 +15,7 @@ wheels/
 .coverage.*
 htmlcov/
 
-# ---- Virtual environments / secrets ----
+# ---- Virtual environments ----
 .venv/
 .venv*/
 venv/
@@ -27,14 +23,25 @@ venv*/
 ENV/
 env/
 
+# ---- Environment / secrets ----
 .env
 .env.*
 !.env.example
+!.env.template
 
 # ---- Jupyter ----
 .ipynb_checkpoints/
 
-# ---- OS / editor ----
+# ---- Node / npm (if used) ----
+node_modules/
+.npm/
+.npmrc.local
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ---- OS / editors ----
 .DS_Store
 Thumbs.db
 .idea/
@@ -42,10 +49,19 @@ Thumbs.db
 *.swp
 *.swo
 
+# ---- Logs / runtime files ----
+*.log
+*.pid
+
 # ---- Local data / outputs (large or generated) ----
 data/
 outputs/
 logs/
 runs/
+
+# Repo-specific generated datasets
 Analysis/scoring_data/
+Analysis/data_1g/
+
+# Competition artifacts
 Competition/dedup_submit_*.json
