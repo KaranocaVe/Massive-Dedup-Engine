@@ -296,7 +296,7 @@ def _jaccard_from_sorted_unique(a: np.ndarray, b: np.ndarray) -> float:
 
 
 @with_resource_libraries("dedup_engine.py")
-@with_python_requirements("xxhash")
+@with_python_requirements("xxhash", "rapidfuzz")
 def udtf_extract_lines(
     row, line_min_len: int, line_max_len: int, max_lines: int, min_doc_len: int = 0
 ):
@@ -380,7 +380,7 @@ def make_template_cleaner(
     template_hashes_frozen = frozenset(template_hashes)
 
     @with_resource_libraries("dedup_engine.py")
-    @with_python_requirements("xxhash")
+    @with_python_requirements("xxhash", "rapidfuzz")
     def _clean_chunk(pdf):
         import xxhash
 
@@ -466,27 +466,31 @@ def make_template_cleaner(
 
 
 def _levenshtein_distance_banded(a: str, b: str, max_dist: int) -> int:
-    # Early exit banded DP (pure python), suitable for <=200 chars.
-    if a == b:
-        return 0
-    if len(a) < len(b):
-        a, b = b, a
-    if len(a) - len(b) > max_dist:
-        return max_dist + 1
-    prev = list(range(len(b) + 1))
-    for i, ca in enumerate(a, start=1):
-        cur = [i]
-        row_min = cur[0]
-        for j, cb in enumerate(b, start=1):
-            cost = 0 if ca == cb else 1
-            v = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
-            cur.append(v)
-            if v < row_min:
-                row_min = v
-        if row_min > max_dist:
+    try:
+        from rapidfuzz.distance import Levenshtein
+        return Levenshtein.distance(a, b, score_cutoff=max_dist)
+    except ImportError:
+        if a == b:
+            return 0
+        if len(a) < len(b):
+            a, b = b, a
+        if len(a) - len(b) > max_dist:
             return max_dist + 1
-        prev = cur
-    return prev[-1]
+        prev = list(range(len(b) + 1))
+        for i, ca in enumerate(a, start=1):
+            cur = [i]
+            row_min = cur[0]
+            for j, cb in enumerate(b, start=1):
+                cost = 0 if ca == cb else 1
+                v = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+                cur.append(v)
+                if v < row_min:
+                    row_min = v
+            if row_min > max_dist:
+                return max_dist + 1
+            prev = cur
+        return prev[-1]
+
 
 
 @with_resource_libraries("dedup_engine.py")
@@ -514,7 +518,7 @@ def udf_short_drop_row(row, short_edit_threshold: float):
         return (rid, 0)
 
     thresh = float(short_edit_threshold)
-    max_dist = int(math.ceil((1.0 - thresh) * max_len))
+    max_dist = int((1.0 - thresh) * max_len + 1e-9)
     if abs(len(a) - len(b)) > max_dist:
         return (rid, 0)
 
@@ -543,7 +547,7 @@ def udf_short_drop_pair(row, short_edit_threshold: float):
         return (rid, rep_rid, 0)
 
     thresh = float(short_edit_threshold)
-    max_dist = int(math.ceil((1.0 - thresh) * max_len))
+    max_dist = int((1.0 - thresh) * max_len + 1e-9)
     if abs(len(a) - len(b)) > max_dist:
         return (rid, rep_rid, 0)
 
@@ -583,7 +587,7 @@ def make_short_deduper(
                 drops.append(0)
                 continue
             # Use ceil so borderline cases at the threshold are not skipped due to float rounding.
-            max_dist = int(np.ceil((1.0 - thresh) * max_len))
+            max_dist = int((1.0 - thresh) * max_len + 1e-9)
             if abs(len(a) - len(b)) > max_dist:
                 drops.append(0)
                 continue
@@ -838,7 +842,7 @@ def short_lsh_dedup(
 
 
 @with_resource_libraries("dedup_engine.py")
-@with_python_requirements("xxhash")
+@with_python_requirements("xxhash", "rapidfuzz")
 def udtf_lsh_bands(
     row,
     short_len: int,
@@ -899,7 +903,7 @@ def udtf_lsh_bands(
 
 
 @with_resource_libraries("dedup_engine.py")
-@with_python_requirements("xxhash")
+@with_python_requirements("xxhash", "rapidfuzz")
 def udtf_lsh_bucket_keys(
     row,
     short_len: int,

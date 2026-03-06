@@ -23,12 +23,6 @@ venv*/
 ENV/
 env/
 
-# ---- Environment / secrets ----
-.env
-.env.*
-!.env.example
-!.env.template
-
 # ---- Jupyter ----
 .ipynb_checkpoints/
 
