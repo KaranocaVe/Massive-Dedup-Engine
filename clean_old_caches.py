@@ -1,34 +1,34 @@
-import os
-from odps import ODPS
+from repo_env import make_odps, merged_env, resolve_external_table_name
 
-env = {}
-with open(".env", "r") as f:
-    for line in f:
-        if "=" in line:
-            k, v = line.strip().split("=", 1)
-            env[k] = v
 
-o = ODPS(env["MC_ACCESS_ID"], env["MC_ACCESS_KEY"], project=env["MC_PROJECT"], endpoint=env.get("MC_ENDPOINT", "https://service.cn-chengdu.maxcompute.aliyun.com/api"))
+env = merged_env()
+o = make_odps(env, default_endpoint="https://service.cn-chengdu.maxcompute.aliyun.com/api")
 
-current_cache_tag = \"<CACHE_TAG>\"
-current_ext_table = "tianchi_dedup_ext_submit_<RUN_TAG>_100g"
+current_cache_tag = (env.get("CACHE_TAG") or "").strip()
+current_ext_table = (env.get("CURRENT_EXT_TABLE") or "").strip()
+external_prefix = (env.get("OSS_EXTERNAL_TABLE_PREFIX") or "tianchi_dedup_ext_submit").strip()
+dry_run = env.get("DRY_RUN", "1").lower() not in {"0", "false", "no"}
+
+if not current_ext_table and (env.get("RUN_TAG") or "").strip():
+    current_ext_table = resolve_external_table_name(env)
 
 tables_to_delete = []
 for table in o.list_tables():
     name = table.name
-    # Clean old cache tags
-    if name.startswith("tianchi_dedup_cache_") and current_cache_tag not in name:
+    if current_cache_tag and name.startswith("tianchi_dedup_cache_") and current_cache_tag not in name:
         tables_to_delete.append(name)
-    # Clean old submission result external tables (except the current one)
-    elif name.startswith("tianchi_dedup_ext_submit_") and name != current_ext_table:
+    elif current_ext_table and name.startswith(f"{external_prefix}_") and name != current_ext_table:
         tables_to_delete.append(name)
 
 print(f"Planning to delete {len(tables_to_delete)} old tables...")
-for t in tables_to_delete:
+for table_name in tables_to_delete:
     try:
-        o.delete_table(t, if_exists=True)
-        print(f"DELETED: {t}")
+        if dry_run:
+            print(f"DRY RUN: would delete {table_name}")
+        else:
+            o.delete_table(table_name, if_exists=True)
+            print(f"DELETED: {table_name}")
     except Exception as e:
-        print(f"FAILED to delete {t}: {e}")
+        print(f"FAILED to delete {table_name}: {e}")
 
 print("Cleanup finished.")

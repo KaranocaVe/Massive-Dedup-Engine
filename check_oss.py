@@ -1,17 +1,22 @@
-import os
 import oss2
 
-env = {}
-with open(".env", "r") as f:
-    for line in f:
-        if "=" in line:
-            k, v = line.strip().split("=", 1)
-            env[k] = v
+from repo_env import merged_env, require_value, resolve_oss_prefix
 
-auth = oss2.Auth(env["OSS_ACCESS_ID"], env["OSS_ACCESS_KEY"])
-bucket = oss2.Bucket(auth, "http://oss-cn-chengdu.aliyuncs.com", env["OSS_BUCKET"])
 
-prefix = "dedup_result/submit_run_<RUN_TAG>_100g/"
+env = merged_env()
+
+access_id = env.get("OSS_ACCESS_ID") or env.get("MC_ACCESS_ID")
+access_key = env.get("OSS_ACCESS_KEY") or env.get("MC_ACCESS_KEY")
+region = (env.get("OSS_REGION") or "cn-chengdu").strip()
+bucket_name = require_value("OSS_BUCKET", env.get("OSS_BUCKET"))
+
+auth = oss2.Auth(
+    require_value("OSS_ACCESS_ID or MC_ACCESS_ID", access_id),
+    require_value("OSS_ACCESS_KEY or MC_ACCESS_KEY", access_key),
+)
+bucket = oss2.Bucket(auth, f"http://oss-{region}.aliyuncs.com", bucket_name)
+
+prefix = resolve_oss_prefix(env)
 print(f"Checking OSS prefix: {prefix}")
 
 count = 0

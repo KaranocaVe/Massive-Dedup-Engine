@@ -1,21 +1,15 @@
-import os
-import time
-from odps import ODPS
+from repo_env import make_odps, merged_env, resolve_external_table_name
 
-env = {}
-with open(".env", "r") as f:
-    for line in f:
-        if "=" in line:
-            k, v = line.strip().split("=", 1)
-            env[k] = v
 
-o = ODPS(env["MC_ACCESS_ID"], env["MC_ACCESS_KEY"], project=env["MC_PROJECT"], endpoint=env.get("MC_ENDPOINT", "https://service.cn-chengdu.maxcompute.aliyun.com/api"))
+env = merged_env()
+o = make_odps(env, default_endpoint="https://service.cn-chengdu.maxcompute.aliyun.com/api")
+table_name = resolve_external_table_name(env)
 
 try:
     inst = o.run_sql("SHOW TABLES;")
     inst.wait_for_success()
     for record in inst.open_reader():
-        if "tianchi_dedup_ext_submit_<RUN_TAG>_100g" in str(record):
+        if table_name in str(record):
             print("FOUND EXTERNAL TABLE IN SQL LIST!")
             break
     else:

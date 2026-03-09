@@ -47,6 +47,11 @@ Thumbs.db
 *.log
 *.pid
 
+# ---- Secrets / local config ----
+.env
+.env.*
+!.env.example
+
 # ---- Local data / outputs (large or generated) ----
 data/
 outputs/
@@ -59,3 +64,22 @@ Analysis/data_1g/
 
 # Competition artifacts
 Competition/dedup_submit_*.json
+Competition/logs/
+Competition/runs/
+
+# Delivery / local backup artifacts
+Tianchi_Dedup_Final_Delivery/
+Tianchi_Dedup_Final_Delivery.zip
+original_*.py
+original_*.ipynb
+
+# Local one-off maintenance scripts
+fix_*.py
+fix_*.sh
+patch_notebook_for_delivery.py
+patch_notebook_v13.py
+package_delivery.sh
+run_100g_v13.sh
+update_notebook_keys.py
+update_sxl.py
+天池征文_*.md

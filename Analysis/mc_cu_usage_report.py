@@ -53,7 +53,7 @@ class JobAgg:
 
 
 def _load_dotenv_if_present() -> None:
-    # Optional convenience: load `.env` to pick up `MC_PROJECT` without requiring `source .env`.
+    # Optional convenience: load `.env` to pick up project / credential variables without requiring `source .env`.
     candidates = [
         os.path.join(os.getcwd(), ".env"),
         os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env")),
@@ -85,6 +85,20 @@ def _load_dotenv_if_present() -> None:
 
 
 def _run_aliyun_json(argv: list[str], *, retries: int = 3, retry_backoff_s: float = 0.6) -> dict:
+    def _redact_argv(parts: list[str]) -> str:
+        sensitive_flags = {"--access-key-id", "--access-key-secret", "--sts-token", "--private-key"}
+        redacted: list[str] = []
+        i = 0
+        while i < len(parts):
+            item = parts[i]
+            if item in sensitive_flags and i + 1 < len(parts):
+                redacted.extend([item, "***REDACTED***"])
+                i += 2
+                continue
+            redacted.append(item)
+            i += 1
+        return " ".join(redacted)
+
     last_err: str | None = None
     for attempt in range(retries):
         proc = subprocess.run(argv, capture_output=True, text=True)
@@ -96,12 +110,45 @@ def _run_aliyun_json(argv: list[str], *, retries: int = 3, retry_backoff_s: floa
         last_err = (proc.stderr or proc.stdout or "").strip()
         if attempt + 1 < retries:
             time.sleep(retry_backoff_s * (2**attempt))
-    raise RuntimeError(f"aliyun failed: {' '.join(argv)}\n{last_err}")
+    raise RuntimeError(f"aliyun failed: {_redact_argv(argv)}\n{last_err}")
+
+
+def _aliyun_base_args() -> list[str]:
+    env = os.environ
+    access_id = (
+        env.get("ALIYUN_ACCESS_KEY_ID")
+        or env.get("ALIBABA_CLOUD_ACCESS_KEY_ID")
+        or env.get("MC_ACCESS_ID")
+        or ""
+    )
+    access_key = (
+        env.get("ALIYUN_ACCESS_KEY_SECRET")
+        or env.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET")
+        or env.get("MC_ACCESS_KEY")
+        or ""
+    )
+    sts_token = (
+        env.get("ALIYUN_STS_TOKEN")
+        or env.get("ALIBABA_CLOUD_STS_TOKEN")
+        or env.get("ALIBABA_CLOUD_SECURITY_TOKEN")
+        or env.get("MC_STS_TOKEN")
+        or ""
+    )
+    profile = env.get("ALIYUN_PROFILE") or ""
+
+    argv = ["aliyun"]
+    if access_id and access_key:
+        argv += ["--access-key-id", access_id, "--access-key-secret", access_key]
+        if sts_token:
+            argv += ["--sts-token", sts_token]
+    elif profile:
+        argv += ["--profile", profile]
+    return argv
 
 
 def _get_project_region(project_name: str) -> str | None:
     try:
-        resp = _run_aliyun_json(["aliyun", "maxcompute", "GetProject", "--projectName", project_name], retries=1)
+        resp = _run_aliyun_json(_aliyun_base_args() + ["maxcompute", "GetProject", "--projectName", project_name], retries=1)
     except Exception:
         return None
     region = (resp.get("data") or {}).get("regionId")
@@ -126,7 +173,7 @@ def _iter_job_infos_range(
     if job_owner:
         base_body["jobOwnerList"] = [job_owner]
 
-    common_args = ["aliyun", "maxcompute", "ListJobInfos", "--pageSize", str(page_size)]
+    common_args = _aliyun_base_args() + ["maxcompute", "ListJobInfos", "--pageSize", str(page_size)]
     if region:
         common_args += ["--region", region]
 
